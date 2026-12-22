@@ -3,7 +3,7 @@
   "name": "Harvest Thermal",
   "categories": [
     "climate.heat_pumps_air_conditioning",
-    "climate.water_heaters",
+    "climate.water_heaters"
   ],
   "codeowners": ["@UlysseM"],
   "config_flow": true,
