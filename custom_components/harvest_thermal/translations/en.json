@@ -1,0 +1,136 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Harvest Thermal",
+        "description": "Enter the IP address or hostname of your local Harvest Thermal controller.",
+        "data": {
+          "host": "Host or IP address"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Harvest Thermal",
+        "description": "Update the IP address or hostname of your Harvest Thermal controller.",
+        "data": {
+          "host": "Host or IP address"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the Harvest Thermal controller.",
+      "invalid_host": "Invalid host or IP address.",
+      "invalid_response": "Unexpected response received from the Harvest Thermal controller.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Harvest Thermal controller is already configured.",
+      "reconfigure_successful": "Reconfiguration was successful."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "heat_pump_power": {
+        "name": "SANCO2 heat pump power"
+      },
+      "air_handler_power": {
+        "name": "Air handler power"
+      },
+      "supplemental_heat_pump_power": {
+        "name": "Supplemental heat pump power"
+      },
+      "circulation_pump_power": {
+        "name": "Circulation pump power"
+      },
+      "dhw_flow": {
+        "name": "Domestic hot water flow"
+      },
+      "dhw_total": {
+        "name": "Domestic hot water usage"
+      },
+      "tank_volume": {
+        "name": "Primary tank volume"
+      },
+      "temp_mid_tank": {
+        "name": "Mid-tank temperature"
+      },
+      "temp_hot_supply": {
+        "name": "Hot water supply temperature"
+      },
+      "temp_dhw_supply": {
+        "name": "Domestic hot water temperature"
+      },
+      "temp_heating_return": {
+        "name": "Heating return temperature"
+      },
+      "temp_cold_main": {
+        "name": "Cold water inlet temperature"
+      },
+      "temp_sanco2_in": {
+        "name": "SANCO2 cold inlet temperature"
+      },
+      "temp_sanco2_out": {
+        "name": "SANCO2 hot outlet temperature"
+      },
+      "temp_outdoor": {
+        "name": "Outdoor air temperature"
+      },
+      "heater_output": {
+        "name": "Heating output"
+      },
+      "circulation_pump_flow": {
+        "name": "Circulation pump flow"
+      },
+      "heating_flow_total": {
+        "name": "Space heating water flow total"
+      },
+      "soc_gallons": {
+        "name": "Tank charge (equivalent gallons)"
+      },
+      "thermostat_call": {
+        "name": "Thermostat call"
+      },
+      "operating_mode": {
+        "name": "Operating mode"
+      },
+      "heating_tier": {
+        "name": "Heating capacity tier"
+      },
+      "heating_capacity": {
+        "name": "Heating capacity"
+      }
+    },
+    "binary_sensor": {
+      "charging": {
+        "name": "Tank charging"
+      },
+      "hp_lockout": {
+        "name": "Heat pump lockout"
+      },
+      "heater_active": {
+        "name": "Space heater active"
+      },
+      "heater_boost": {
+        "name": "Stage 2 heating boost"
+      },
+      "hydro_priority": {
+        "name": "Hydro priority"
+      }
+    },
+    "switch": {
+      "force_charging": {
+        "name": "Force charging"
+      },
+      "away_mode": {
+        "name": "Away mode"
+      },
+      "away_keeps_hot_water": {
+        "name": "Away mode keeps hot water"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Refresh now"
+      }
+    }
+  }
+}
