@@ -34,11 +34,17 @@ def _install_stubs() -> None:
             self.key = key
             self.default = default
 
+    class Optional:
+        def __init__(self, key: Any, default: Any = None) -> None:
+            self.key = key
+            self.default = default
+
     class Schema:
         def __init__(self, schema: dict[Any, Any]) -> None:
             self.schema = schema
 
     vol_mod.Required = Required
+    vol_mod.Optional = Optional
     vol_mod.Schema = Schema
     sys.modules["voluptuous"] = vol_mod
 
@@ -47,6 +53,7 @@ def _install_stubs() -> None:
 
     const_mod = types.ModuleType("homeassistant.const")
     const_mod.CONF_HOST = "host"
+    const_mod.CONF_PASSWORD = "password"
     const_mod.PERCENTAGE = "%"
 
     class EntityCategory(StrEnum):
@@ -109,7 +116,11 @@ def _install_stubs() -> None:
     class HomeAssistantError(Exception):
         pass
 
+    class ConfigEntryAuthFailed(HomeAssistantError):
+        pass
+
     exc_mod.HomeAssistantError = HomeAssistantError
+    exc_mod.ConfigEntryAuthFailed = ConfigEntryAuthFailed
     sys.modules["homeassistant.exceptions"] = exc_mod
 
     ce_mod = types.ModuleType("homeassistant.config_entries")
@@ -142,6 +153,7 @@ def _install_stubs() -> None:
             self._unique_id: str | None = None
             self._configured_ids: set[str] = set()
             self._reconfigure_entry: Any = None
+            self._reauth_entry: Any = None
 
         async def async_set_unique_id(self, unique_id: str) -> None:
             self._unique_id = unique_id
@@ -166,24 +178,34 @@ def _install_stubs() -> None:
             step_id: str,
             data_schema: Any,
             errors: dict[str, str] | None = None,
+            description_placeholders: dict[str, str] | None = None,
         ) -> dict[str, Any]:
             return {
                 "type": "form",
                 "step_id": step_id,
                 "data_schema": data_schema,
                 "errors": errors or {},
+                "description_placeholders": description_placeholders or {},
             }
 
         def _get_reconfigure_entry(self) -> Any:
             return self._reconfigure_entry
 
+        def _get_reauth_entry(self) -> Any:
+            return self._reauth_entry
+
         def async_update_reload_and_abort(
             self, entry: Any, *, data_updates: dict[str, Any]
         ) -> dict[str, Any]:
             entry.data = {**entry.data, **data_updates}
+            reason = (
+                "reauth_successful"
+                if self._reauth_entry is entry
+                else "reconfigure_successful"
+            )
             return {
                 "type": "abort",
-                "reason": "reconfigure_successful",
+                "reason": reason,
                 "data": entry.data,
             }
 
@@ -362,13 +384,17 @@ import aiohttp  # noqa: E402
 from homeassistant.config_entries import AbortFlow, ConfigEntry  # noqa: E402
 from homeassistant.const import (  # noqa: E402
     CONF_HOST,
+    CONF_PASSWORD,
     PERCENTAGE,
     UnitOfPower,
     UnitOfVolume,
     UnitOfVolumeFlowRate,
 )
 from homeassistant.core import HomeAssistant  # noqa: E402
-from homeassistant.exceptions import HomeAssistantError  # noqa: E402
+from homeassistant.exceptions import (  # noqa: E402
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+)
 from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
 
 from custom_components.harvest_thermal import (  # noqa: E402
@@ -378,6 +404,7 @@ from custom_components.harvest_thermal import (  # noqa: E402
 )
 from custom_components.harvest_thermal.api import (  # noqa: E402
     HarvestApiClient,
+    HarvestAuthError,
     HarvestConnectionError,
     HarvestData,
     HarvestInvalidResponseError,
@@ -386,6 +413,7 @@ from custom_components.harvest_thermal.api import (  # noqa: E402
     compute_heater_output_btuh,
     compute_soc_percent,
     convert_centiwatts_to_watts,
+    extract_pod_name,
     format_operating_mode,
     format_thermostat_call,
     is_charging,
@@ -402,6 +430,7 @@ from custom_components.harvest_thermal.button import (  # noqa: E402
 )
 from custom_components.harvest_thermal.config_flow import HarvestConfigFlow  # noqa: E402
 from custom_components.harvest_thermal.const import (  # noqa: E402
+    CONF_POD_NAME,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FORCE_CHARGE_OVERRIDE_DURATION,
@@ -418,13 +447,36 @@ from custom_components.harvest_thermal.switch import (  # noqa: E402
 )
 
 
+class _FakeHeaders(dict[str, str]):
+    def getall(self, key: str, default: list[str] | None = None) -> list[str]:
+        val = self.get(key)
+        if val is None:
+            return [] if default is None else default
+        return [val] if isinstance(val, str) else list(val)
+
+
+class _FakeMorsel:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
 class _FakeResponse:
     def __init__(
-        self, status: int, payload: Any = None, json_err: Exception | None = None
+        self,
+        status: int,
+        payload: Any = None,
+        json_err: Exception | None = None,
+        *,
+        text_body: str = "",
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
     ) -> None:
         self.status = status
         self._payload = payload
         self._json_err = json_err
+        self._text_body = text_body
+        self.headers = _FakeHeaders(headers or {})
+        self.cookies = {k: _FakeMorsel(v) for k, v in (cookies or {}).items()}
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -437,28 +489,43 @@ class _FakeResponse:
             raise self._json_err
         return self._payload
 
+    async def text(self) -> str:
+        return self._text_body
+
 
 class _FakeSession:
     def __init__(self) -> None:
-        self.get_responses: dict[str, _FakeResponse | Exception] = {}
-        self.post_responses: dict[str, _FakeResponse | Exception] = {}
+        self.get_responses: dict[str, Any] = {}
+        self.post_responses: dict[str, Any] = {}
         self.calls: list[tuple[str, str, Any]] = []
+        self.call_headers: list[dict[str, str] | None] = []
         self.get_counts: dict[str, int] = {}
+
+    def _resolve(self, mapping: dict[str, Any], url: str, default_status: int) -> _FakeResponse:
+        resp = mapping.get(url, _FakeResponse(default_status))
+        if isinstance(resp, list):
+            resp = resp.pop(0) if len(resp) > 1 else resp[0]
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
 
     def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResponse:
         self.calls.append(("GET", url, None))
+        self.call_headers.append(headers)
         self.get_counts[url] = self.get_counts.get(url, 0) + 1
-        resp = self.get_responses.get(url, _FakeResponse(404))
-        if isinstance(resp, Exception):
-            raise resp
-        return resp
+        return self._resolve(self.get_responses, url, 404)
 
-    def post(self, url: str, json: Any = None) -> _FakeResponse:
-        self.calls.append(("POST", url, json))
-        resp = self.post_responses.get(url, _FakeResponse(200))
-        if isinstance(resp, Exception):
-            raise resp
-        return resp
+    def post(
+        self,
+        url: str,
+        json: Any = None,
+        data: Any = None,
+        headers: dict[str, str] | None = None,
+        allow_redirects: bool = True,
+    ) -> _FakeResponse:
+        self.calls.append(("POST", url, data if data is not None else json))
+        self.call_headers.append(headers)
+        return self._resolve(self.post_responses, url, 200)
 
 
 class TestHarvestApi(unittest.IsolatedAsyncioTestCase):
@@ -736,6 +803,110 @@ class TestHarvestApi(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HarvestInvalidResponseError):
             await client.async_get_data()
 
+    async def test_extract_pod_name_and_probe(self) -> None:
+        login_html = (
+            '<html><head><meta name="pod-name" content="TestPod1234"></head>'
+            '<body><form><input name="username" value="TestPod1234"></form></body></html>'
+        )
+        self.assertEqual(extract_pod_name(login_html), "TestPod1234")
+        input_only_html = '<input type="text" name="username" value="HarvestPod9999" />'
+        self.assertEqual(extract_pod_name(input_only_html), "HarvestPod9999")
+        self.assertIsNone(extract_pod_name("<html><body>no pod</body></html>"))
+
+        session = _FakeSession()
+        session.get_responses["http://192.168.1.20/"] = _FakeResponse(
+            401,
+            text_body=login_html,
+            headers={"X-Harvest-Login": "required"},
+        )
+        client = HarvestApiClient("192.168.1.20", session)  # type: ignore[arg-type]
+        probe = await client.async_probe()
+        self.assertTrue(probe.auth_required)
+        self.assertEqual(probe.pod_name, "TestPod1234")
+
+        session.get_responses["http://192.168.1.20/"] = _FakeResponse(
+            200, text_body="<html><body>open pod</body></html>"
+        )
+        probe_open = await client.async_probe()
+        self.assertFalse(probe_open.auth_required)
+        self.assertIsNone(probe_open.pod_name)
+
+    async def test_auth_login_and_401_retry(self) -> None:
+        session = _FakeSession()
+        session.get_responses["http://192.168.1.20/api/installer-data"] = [
+            _FakeResponse(401, headers={"X-Harvest-Login": "required"}),
+            _FakeResponse(200, {"data": {"snapshot": {"P1": 600, "SOC": 92}}}),
+        ]
+        session.get_responses["http://192.168.1.20/api/properties"] = _FakeResponse(
+            200,
+            {
+                "data": {
+                    "tank": {"primary": {"volume": 100}},
+                    "ts": {"soc": {"data": 92}},
+                }
+            },
+        )
+        session.post_responses["http://192.168.1.20/login"] = _FakeResponse(
+            303, cookies={"ia_session": "tok123"}
+        )
+        session.post_responses["http://192.168.1.20/charge-now"] = [
+            _FakeResponse(401),
+            _FakeResponse(200),
+        ]
+
+        client = HarvestApiClient(
+            "192.168.1.20",
+            session,  # type: ignore[arg-type]
+            password="Connect2harvest!",
+            pod_name="TestPod1234",
+        )
+        data = await client.async_get_data()
+        self.assertAlmostEqual(data.soc_percent, 50.0)
+        # Login was posted with username + password + next
+        login_calls = [c for c in session.calls if c[1].endswith("/login")]
+        self.assertEqual(len(login_calls), 1)
+        self.assertEqual(
+            login_calls[0][2],
+            {
+                "password": "Connect2harvest!",
+                "next": "/",
+                "username": "TestPod1234",
+            },
+        )
+        # Subsequent GETs carried the ia_session cookie header
+        self.assertTrue(
+            any(
+                h and h.get("Cookie") == "ia_session=tok123"
+                for h in session.call_headers
+            )
+        )
+
+        # POST 401 triggers re-login and succeeds on retry
+        await client.async_start_force_charge()
+        login_calls = [c for c in session.calls if c[1].endswith("/login")]
+        self.assertEqual(len(login_calls), 2)
+
+        # Missing password raises HarvestAuthError immediately on 401
+        no_pw_session = _FakeSession()
+        no_pw_session.get_responses["http://192.168.1.20/api/installer-data"] = (
+            _FakeResponse(401)
+        )
+        no_pw_client = HarvestApiClient("192.168.1.20", no_pw_session)  # type: ignore[arg-type]
+        with self.assertRaises(HarvestAuthError):
+            await no_pw_client.async_get_data()
+
+        # Wrong password raises HarvestAuthError
+        bad_pw_session = _FakeSession()
+        bad_pw_session.get_responses["http://192.168.1.20/api/installer-data"] = (
+            _FakeResponse(401)
+        )
+        bad_pw_session.post_responses["http://192.168.1.20/login"] = _FakeResponse(401)
+        bad_pw_client = HarvestApiClient(
+            "192.168.1.20", bad_pw_session, password="wrong"  # type: ignore[arg-type]
+        )
+        with self.assertRaises(HarvestAuthError):
+            await bad_pw_client.async_get_data()
+
 
 class _FakeClient:
     def __init__(self) -> None:
@@ -854,6 +1025,10 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
 
         client.get_error = HarvestConnectionError("offline")
         with self.assertRaises(UpdateFailed):
+            await coord._async_update_data()
+
+        client.get_error = HarvestAuthError("bad password")
+        with self.assertRaises(ConfigEntryAuthFailed):
             await coord._async_update_data()
 
     async def test_all_33_entities_and_translations(self) -> None:
@@ -1010,8 +1185,18 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
 class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
     """Tests for config_flow.py."""
 
-    async def test_user_and_reconfigure_flows(self) -> None:
+    async def test_user_auth_reauth_and_reconfigure_flows(self) -> None:
+        login_html = (
+            '<html><head><meta name="pod-name" content="TestPod1234"></head>'
+            '<body><input name="username" value="TestPod1234"></body></html>'
+        )
         session = _FakeSession()
+        session.get_responses["http://192.168.1.20/"] = _FakeResponse(
+            401, text_body=login_html, headers={"X-Harvest-Login": "required"}
+        )
+        session.post_responses["http://192.168.1.20/login"] = _FakeResponse(
+            303, cookies={"ia_session": "tok123"}
+        )
         session.get_responses["http://192.168.1.20/api/properties"] = _FakeResponse(
             200,
             {
@@ -1021,42 +1206,100 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
                 }
             },
         )
-        session.get_responses["http://192.168.1.20/api/installer-data"] = (
-            _FakeResponse(200, {"data": {"snapshot": {"P1": 600}}})
-        )
+        session.get_responses["http://192.168.1.20/api/installer-data"] = [
+            _FakeResponse(401, headers={"X-Harvest-Login": "required"}),
+            _FakeResponse(200, {"data": {"snapshot": {"P1": 600}}}),
+        ]
 
         flow = HarvestConfigFlow()
         flow.hass = HomeAssistant()
         flow.hass._session = session
 
+        # Step 1: initial form asks for host
         form = await flow.async_step_user()
         self.assertEqual(form["type"], "form")
         self.assertEqual(form["step_id"], "user")
 
-        result = await flow.async_step_user({CONF_HOST: "192.168.1.20"})
+        # Submitting host probes GET / and advances to step 2 (auth) with prefilled pod name
+        auth_form = await flow.async_step_user({CONF_HOST: "192.168.1.20"})
+        self.assertEqual(auth_form["type"], "form")
+        self.assertEqual(auth_form["step_id"], "auth")
+        self.assertEqual(
+            auth_form["description_placeholders"], {"pod_url": "http://192.168.1.20"}
+        )
+        schema_keys = {k.key: k for k in auth_form["data_schema"].schema}
+        self.assertEqual(schema_keys[CONF_POD_NAME].default, "TestPod1234")
+
+        # Step 2: submitting credentials validates and creates entry
+        result = await flow.async_step_auth(
+            {CONF_POD_NAME: "TestPod1234", CONF_PASSWORD: "Connect2harvest!"}
+        )
         self.assertEqual(result["type"], "create_entry")
         self.assertEqual(result["unique_id"], "192.168.1.20")
+        self.assertEqual(result["title"], "Harvest Thermal (TestPod1234)")
         self.assertEqual(result["data"][CONF_HOST], "http://192.168.1.20")
+        self.assertEqual(result["data"][CONF_POD_NAME], "TestPod1234")
+        self.assertEqual(result["data"][CONF_PASSWORD], "Connect2harvest!")
 
+        # Duplicate host aborts on step 1
         flow._configured_ids.add("192.168.1.20")
         with self.assertRaises(AbortFlow):
             await flow.async_step_user({CONF_HOST: "192.168.1.20"})
 
+        # Invalid host shows error on step 1
         invalid = await flow.async_step_user({CONF_HOST: "   "})
         self.assertEqual(invalid["errors"]["base"], "invalid_host")
 
-        session.get_responses["http://10.0.0.5/api/installer-data"] = (
-            aiohttp.ClientError("timeout")
-        )
+        # Unreachable host shows cannot_connect on step 1
+        session.get_responses["http://10.0.0.5/"] = aiohttp.ClientError("timeout")
         conn_err = await flow.async_step_user({CONF_HOST: "10.0.0.5"})
         self.assertEqual(conn_err["errors"]["base"], "cannot_connect")
 
-        session.get_responses["http://10.0.0.6/api/installer-data"] = (
-            _FakeResponse(200, {"bad": True})
+        # Invalid auth shows invalid_auth on step 2
+        session.get_responses["http://10.0.0.7/"] = _FakeResponse(
+            401, text_body=login_html, headers={"X-Harvest-Login": "required"}
         )
-        resp_err = await flow.async_step_user({CONF_HOST: "10.0.0.6"})
+        session.get_responses["http://10.0.0.7/api/installer-data"] = _FakeResponse(401)
+        session.post_responses["http://10.0.0.7/login"] = _FakeResponse(401)
+        step2 = await flow.async_step_user({CONF_HOST: "10.0.0.7"})
+        self.assertEqual(step2["step_id"], "auth")
+        auth_err = await flow.async_step_auth(
+            {CONF_POD_NAME: "TestPod1234", CONF_PASSWORD: "wrong"}
+        )
+        self.assertEqual(auth_err["errors"]["base"], "invalid_auth")
+
+        # Invalid response shows invalid_response on step 2
+        session.get_responses["http://10.0.0.6/"] = _FakeResponse(200)
+        session.get_responses["http://10.0.0.6/api/installer-data"] = _FakeResponse(
+            200, {"bad": True}
+        )
+        step2_open = await flow.async_step_user({CONF_HOST: "10.0.0.6"})
+        self.assertEqual(step2_open["step_id"], "auth")
+        resp_err = await flow.async_step_auth({CONF_POD_NAME: "", CONF_PASSWORD: ""})
         self.assertEqual(resp_err["errors"]["base"], "invalid_response")
 
+        # Reauth flow probes missing pod name and updates password
+        reauth_entry = ConfigEntry(
+            unique_id="192.168.1.20", data={CONF_HOST: "http://192.168.1.20"}
+        )
+        flow._reauth_entry = reauth_entry
+        session.get_responses["http://192.168.1.20/api/installer-data"] = _FakeResponse(
+            200, {"data": {"snapshot": {"P1": 600}}}
+        )
+        reauth_form = await flow.async_step_reauth(reauth_entry.data)
+        self.assertEqual(reauth_form["step_id"], "reauth_confirm")
+        reauth_keys = {k.key: k for k in reauth_form["data_schema"].schema}
+        self.assertEqual(reauth_keys[CONF_POD_NAME].default, "TestPod1234")
+        reauth_res = await flow.async_step_reauth_confirm(
+            {CONF_POD_NAME: "TestPod1234", CONF_PASSWORD: "NewPassword!"}
+        )
+        self.assertEqual(reauth_res["type"], "abort")
+        self.assertEqual(reauth_res["reason"], "reauth_successful")
+        self.assertEqual(reauth_entry.data[CONF_PASSWORD], "NewPassword!")
+        self.assertEqual(reauth_entry.data[CONF_POD_NAME], "TestPod1234")
+
+        # Reconfigure flow: changing host preserves existing password when left blank
+        session.get_responses["http://192.168.1.30/"] = _FakeResponse(200)
         session.get_responses["http://192.168.1.30/api/properties"] = _FakeResponse(
             200,
             {
@@ -1070,13 +1313,42 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
             _FakeResponse(200, {"data": {"snapshot": {"P1": 600}}})
         )
         entry = ConfigEntry(
-            unique_id="192.168.1.20", data={CONF_HOST: "http://192.168.1.20"}
+            unique_id="192.168.1.20",
+            data={
+                CONF_HOST: "http://192.168.1.20",
+                CONF_POD_NAME: "TestPod1234",
+                CONF_PASSWORD: "SavedPassword!",
+            },
         )
         flow._reconfigure_entry = entry
-        reconf = await flow.async_step_reconfigure({CONF_HOST: "192.168.1.30"})
+        reconf = await flow.async_step_reconfigure(
+            {
+                CONF_HOST: "192.168.1.30",
+                CONF_POD_NAME: "TestPod1234",
+                CONF_PASSWORD: "",
+            }
+        )
         self.assertEqual(reconf["type"], "abort")
         self.assertEqual(reconf["reason"], "reconfigure_successful")
         self.assertEqual(entry.data[CONF_HOST], "http://192.168.1.30")
+        self.assertEqual(entry.data[CONF_PASSWORD], "SavedPassword!")
+
+        # Reconfigure flow: updating password on the same host does not abort as duplicate
+        entry_same = ConfigEntry(
+            unique_id="192.168.1.20",
+            data={CONF_HOST: "http://192.168.1.20", CONF_PASSWORD: "Old"},
+        )
+        flow._reconfigure_entry = entry_same
+        reconf_same = await flow.async_step_reconfigure(
+            {
+                CONF_HOST: "192.168.1.20",
+                CONF_POD_NAME: "TestPod1234",
+                CONF_PASSWORD: "Updated",
+            }
+        )
+        self.assertEqual(reconf_same["type"], "abort")
+        self.assertEqual(reconf_same["reason"], "reconfigure_successful")
+        self.assertEqual(entry_same.data[CONF_PASSWORD], "Updated")
 
 
 if __name__ == "__main__":

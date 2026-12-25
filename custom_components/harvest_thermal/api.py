@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -16,6 +17,7 @@ from .const import (
     CIRCULATION_PUMP_POWER_DIVISOR,
     CONTROL_STATE_REFRESH_INTERVAL,
     FORCE_CHARGE_DR_STATE,
+    LOGIN_TIMEOUT,
     MAX_INSTALLER_WAIT_SECONDS,
     MIN_INSTALLER_WAIT_SECONDS,
     PROPERTIES_REFRESH_INTERVAL,
@@ -23,6 +25,16 @@ from .const import (
     SOC_VOLUME_FACTOR,
     SUPPLEMENTAL_HEAT_PUMP_THRESHOLD_WATTS,
 )
+
+_META_POD_NAME_RE = re.compile(
+    r'<meta\s+[^>]*name=["\']pod-name["\'][^>]*content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_INPUT_USERNAME_RE = re.compile(
+    r'<input\s+[^>]*name=["\']username["\'][^>]*value=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_SESSION_COOKIE_RE = re.compile(r"(?:^|,\s*)ia_session=([^;,\s]+)")
 
 THERMOSTAT_CALL_OPTIONS: tuple[str, ...] = (
     "Error",
@@ -53,6 +65,51 @@ class _HttpStatusError(HarvestConnectionError):
 
 class HarvestInvalidResponseError(HarvestApiError):
     """Raised when the Harvest Thermal controller returns an unexpected payload."""
+
+
+class HarvestAuthError(HarvestApiError):
+    """Raised when authentication with the Harvest Thermal controller fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeResult:
+    """Result of probing a Harvest Thermal controller root page."""
+
+    auth_required: bool
+    pod_name: str | None
+
+
+def extract_pod_name(html: str) -> str | None:
+    """Extract the prefilled pod name from the Harvest controller HTML."""
+    for pattern in (_META_POD_NAME_RE, _INPUT_USERNAME_RE):
+        match = pattern.search(html)
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return name
+    return None
+
+
+def _extract_session_cookie(response: Any) -> str | None:
+    """Extract the ia_session cookie value from an aiohttp response."""
+    cookies = getattr(response, "cookies", None)
+    if cookies and "ia_session" in cookies:
+        morsel = cookies["ia_session"]
+        val = getattr(morsel, "value", morsel)
+        if isinstance(val, str) and val:
+            return val
+
+    headers = getattr(response, "headers", None)
+    if headers:
+        getall = getattr(headers, "getall", None)
+        raw_values = getall("Set-Cookie", []) if callable(getall) else [headers.get("Set-Cookie", "")]
+        for raw in raw_values:
+            if not isinstance(raw, str):
+                continue
+            match = _SESSION_COOKIE_RE.search(raw)
+            if match:
+                return match.group(1)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,11 +332,17 @@ class HarvestApiClient:
         self,
         host: str,
         session: aiohttp.ClientSession,
+        *,
+        password: str | None = None,
+        pod_name: str | None = None,
         now_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         """Initialize the client with a host/URL and shared aiohttp session."""
         self._base_url = normalize_base_url(host)
         self._session = session
+        self._password = password or None
+        self._pod_name = (pod_name or "").strip() or None
+        self._session_cookie: str | None = None
         self._now = now_fn
 
         self._cached_volume: float | None = None
@@ -309,6 +372,69 @@ class HarvestApiClient:
         self._next_installer_poll_at = 0.0
         self._installer_bypass_once = True
         self._control_fetched_at = None
+
+    def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Build request headers, attaching the ia_session cookie when present."""
+        headers = dict(extra) if extra else {}
+        if self._session_cookie:
+            headers["Cookie"] = f"ia_session={self._session_cookie}"
+        return headers
+
+    async def async_probe(self) -> ProbeResult:
+        """Probe GET / to check reachability, auth requirement, and prefilled pod name."""
+        url = f"{self._base_url}/"
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                async with self._session.get(url) as response:
+                    headers = getattr(response, "headers", {}) or {}
+                    auth_required = (
+                        response.status == 401
+                        or str(headers.get("X-Harvest-Login", "")).lower() == "required"
+                    )
+                    if response.status >= 400 and not auth_required:
+                        raise _HttpStatusError(response.status, "/")
+                    html = await response.text()
+        except HarvestApiError:
+            raise
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise HarvestConnectionError(f"Request to / failed: {err}") from err
+
+        return ProbeResult(
+            auth_required=auth_required,
+            pod_name=extract_pod_name(html),
+        )
+
+    async def async_login(self) -> None:
+        """Authenticate via POST /login and store the returned ia_session cookie."""
+        if not self._password:
+            raise HarvestAuthError("Password is required to authenticate with Harvest Pod")
+
+        form_data: dict[str, str] = {
+            "password": self._password,
+            "next": "/",
+        }
+        if self._pod_name:
+            form_data["username"] = self._pod_name
+
+        url = f"{self._base_url}/login"
+        try:
+            async with asyncio.timeout(LOGIN_TIMEOUT):
+                async with self._session.post(
+                    url, data=form_data, allow_redirects=False
+                ) as response:
+                    cookie = _extract_session_cookie(response)
+                    if response.status in (200, 302, 303) and cookie:
+                        self._session_cookie = cookie
+                        return
+                    if response.status in (401, 403):
+                        raise HarvestAuthError("Invalid pod name or password")
+                    if response.status >= 400:
+                        raise _HttpStatusError(response.status, "POST /login")
+                    raise HarvestAuthError("Login did not return a session cookie")
+        except HarvestApiError:
+            raise
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise HarvestConnectionError(f"POST /login failed: {err}") from err
 
     async def async_get_data(self) -> HarvestData:
         """Fetch sensor and control data, caching slow-changing endpoints when safe."""
@@ -430,6 +556,8 @@ class HarvestApiClient:
 
         try:
             payload = await self._async_get_json("/htphysics/control-state")
+        except HarvestAuthError:
+            raise
         except _HttpStatusError as err:
             if err.status == 404:
                 self._cached_control = None
@@ -657,14 +785,21 @@ class HarvestApiClient:
             ),
         }
 
-    async def _async_get_json(self, path: str) -> dict[str, Any]:
+    async def _async_get_json(
+        self, path: str, *, _retry_auth: bool = True
+    ) -> dict[str, Any]:
         """Perform an HTTP GET and return the decoded JSON object."""
         url = f"{self._base_url}{path}"
+        headers = self._auth_headers({"Accept": "application/json"})
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
-                async with self._session.get(
-                    url, headers={"Accept": "application/json"}
-                ) as response:
+                async with self._session.get(url, headers=headers) as response:
+                    if response.status == 401:
+                        if _retry_auth and self._password:
+                            self._session_cookie = None
+                            await self.async_login()
+                            return await self._async_get_json(path, _retry_auth=False)
+                        raise HarvestAuthError(f"Authentication required for {path}")
                     if response.status >= 400:
                         raise _HttpStatusError(response.status, path)
                     payload = await response.json(content_type=None)
@@ -684,18 +819,32 @@ class HarvestApiClient:
         return payload
 
     async def _async_post(
-        self, path: str, json_body: dict[str, Any] | None = None
+        self,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+        *,
+        _retry_auth: bool = True,
     ) -> None:
         """Perform an HTTP POST with timeout and status validation."""
         url = f"{self._base_url}{path}"
+        headers = self._auth_headers()
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
-                post_ctx = (
-                    self._session.post(url, json=json_body)
-                    if json_body is not None
-                    else self._session.post(url)
-                )
-                async with post_ctx as response:
+                kwargs: dict[str, Any] = {}
+                if json_body is not None:
+                    kwargs["json"] = json_body
+                if headers:
+                    kwargs["headers"] = headers
+                async with self._session.post(url, **kwargs) as response:
+                    if response.status == 401:
+                        if _retry_auth and self._password:
+                            self._session_cookie = None
+                            await self.async_login()
+                            await self._async_post(
+                                path, json_body=json_body, _retry_auth=False
+                            )
+                            return
+                        raise HarvestAuthError(f"Authentication required for POST {path}")
                     if response.status >= 400:
                         raise _HttpStatusError(response.status, f"POST {path}")
         except HarvestApiError:

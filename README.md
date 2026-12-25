@@ -26,8 +26,9 @@ The local API was reverse-engineered manually; the integration code was generate
 
 1. Go to **Settings → Devices & services → Add integration**.
 2. Search for **Harvest Thermal**.
-3. Enter the IP address or hostname of your Harvest Thermal controller (e.g. `192.168.1.20` or `http://192.168.1.20`).
-4. You can change the host later via the integration's **Reconfigure** menu.
+3. **Step 1 (Pod address)**: Enter the IP address or hostname of your Harvest Thermal Pod (e.g. `192.168.1.20` or `http://192.168.1.20`).
+4. **Step 2 (Pod credentials)**: The **Pod name** is automatically fetched and prefilled from the pod's local web page. Enter the **Password** (the default password is printed on the label underneath the pod, and can be changed by opening the pod's URL in a browser). Older firmware versions without login enabled can leave the password blank.
+5. You can change the host, pod name, or password later via the integration's **Reconfigure** menu (and Home Assistant will automatically prompt you to reauthenticate if the pod's password changes).
 
 ## Entities
 

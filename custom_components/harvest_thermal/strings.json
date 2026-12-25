@@ -3,27 +3,47 @@
     "step": {
       "user": {
         "title": "Connect to Harvest Thermal",
-        "description": "Enter the IP address or hostname of your local Harvest Thermal controller.",
+        "description": "Enter the IP address or hostname of your local Harvest Thermal pod.",
         "data": {
-          "host": "Host or IP address"
+          "host": "Pod address (IP or hostname)"
+        }
+      },
+      "auth": {
+        "title": "Pod credentials",
+        "description": "The default password is written on the label underneath the Harvest Pod. You can modify the default password by going to {pod_url} in your browser and changing it.",
+        "data": {
+          "pod_name": "Pod name",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Harvest Thermal",
+        "description": "The default password is written on the label underneath the Harvest Pod. You can modify the default password by going to {pod_url} in your browser and changing it.",
+        "data": {
+          "pod_name": "Pod name",
+          "password": "Password"
         }
       },
       "reconfigure": {
         "title": "Reconfigure Harvest Thermal",
-        "description": "Update the IP address or hostname of your Harvest Thermal controller.",
+        "description": "Update the address or credentials for your Harvest Thermal pod. Leave the password blank to keep the existing password. The default password is written on the label underneath the pod and can be changed at {pod_url}.",
         "data": {
-          "host": "Host or IP address"
+          "host": "Pod address (IP or hostname)",
+          "pod_name": "Pod name",
+          "password": "Password"
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to the Harvest Thermal controller.",
+      "invalid_auth": "Invalid pod name or password.",
       "invalid_host": "Invalid host or IP address.",
       "invalid_response": "Unexpected response received from the Harvest Thermal controller.",
       "unknown": "Unexpected error occurred."
     },
     "abort": {
       "already_configured": "This Harvest Thermal controller is already configured.",
+      "reauth_successful": "Reauthentication was successful.",
       "reconfigure_successful": "Reconfiguration was successful."
     }
   },

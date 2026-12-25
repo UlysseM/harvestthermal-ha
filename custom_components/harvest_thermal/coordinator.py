@@ -9,10 +9,10 @@ import time
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import HarvestApiClient, HarvestApiError, HarvestData
+from .api import HarvestApiClient, HarvestApiError, HarvestAuthError, HarvestData
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, FORCE_CHARGE_OVERRIDE_DURATION
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,6 +74,10 @@ class HarvestDataUpdateCoordinator(DataUpdateCoordinator[HarvestData]):
 
         try:
             data = await self.client.async_get_data()
+        except HarvestAuthError as err:
+            raise ConfigEntryAuthFailed(
+                f"Authentication failed for Harvest Thermal: {err}"
+            ) from err
         except HarvestApiError as err:
             raise UpdateFailed(
                 f"Error communicating with Harvest Thermal: {err}"

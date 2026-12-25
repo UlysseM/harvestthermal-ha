@@ -4,6 +4,7 @@ from datetime import timedelta
 
 DOMAIN = "harvest_thermal"
 DEFAULT_NAME = "Harvest Thermal"
+CONF_POD_NAME = "pod_name"
 
 # Home Assistant Integration Quality Scale best practice for local_polling.
 # Users can disable polling and drive custom intervals via homeassistant.update_entity.
@@ -15,6 +16,7 @@ MIN_INSTALLER_WAIT_SECONDS = 5.0
 MAX_INSTALLER_WAIT_SECONDS = 64.0
 
 REQUEST_TIMEOUT = 10  # seconds
+LOGIN_TIMEOUT = 30  # seconds (pod password verification can take several seconds)
 
 SOC_VOLUME_FACTOR = 1.84
 CHARGING_THRESHOLD_WATTS = 500.0
