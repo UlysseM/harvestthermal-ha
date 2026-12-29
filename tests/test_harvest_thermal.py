@@ -23,8 +23,12 @@ def _install_stubs() -> None:
     class ClientSession:
         pass
 
+    class DummyCookieJar:
+        pass
+
     aiohttp_mod.ClientError = ClientError
     aiohttp_mod.ClientSession = ClientSession
+    aiohttp_mod.DummyCookieJar = DummyCookieJar
     sys.modules["aiohttp"] = aiohttp_mod
 
     vol_mod = types.ModuleType("voluptuous")
@@ -223,8 +227,37 @@ def _install_stubs() -> None:
     def async_get_clientsession(hass: Any) -> Any:
         return getattr(hass, "_session", None)
 
+    def async_create_clientsession(
+        hass: Any, *, cookie_jar: Any = None, **kwargs: Any
+    ) -> Any:
+        created = getattr(hass, "_created_sessions", None)
+        if created is None:
+            created = []
+            hass._created_sessions = created
+        created.append({"cookie_jar": cookie_jar, **kwargs})
+        return getattr(hass, "_session", None)
+
     aiohttp_client_mod.async_get_clientsession = async_get_clientsession
+    aiohttp_client_mod.async_create_clientsession = async_create_clientsession
     sys.modules["homeassistant.helpers.aiohttp_client"] = aiohttp_client_mod
+
+    selector_mod = types.ModuleType("homeassistant.helpers.selector")
+
+    class TextSelectorType(StrEnum):
+        PASSWORD = "password"
+        TEXT = "text"
+
+    class TextSelectorConfig(dict[str, Any]):
+        pass
+
+    class TextSelector:
+        def __init__(self, config: TextSelectorConfig | None = None) -> None:
+            self.config = config or TextSelectorConfig()
+
+    selector_mod.TextSelector = TextSelector
+    selector_mod.TextSelectorConfig = TextSelectorConfig
+    selector_mod.TextSelectorType = TextSelectorType
+    sys.modules["homeassistant.helpers.selector"] = selector_mod
 
     dr_mod = types.ModuleType("homeassistant.helpers.device_registry")
 
@@ -395,6 +428,10 @@ from homeassistant.exceptions import (  # noqa: E402
     ConfigEntryAuthFailed,
     HomeAssistantError,
 )
+from homeassistant.helpers.selector import (  # noqa: E402
+    TextSelector,
+    TextSelectorType,
+)
 from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
 
 from custom_components.harvest_thermal import (  # noqa: E402
@@ -500,6 +537,16 @@ class _FakeSession:
         self.calls: list[tuple[str, str, Any]] = []
         self.call_headers: list[dict[str, str] | None] = []
         self.get_counts: dict[str, int] = {}
+        self.close_count: int = 0
+
+    async def __aenter__(self) -> _FakeSession:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        self.close_count += 1
 
     def _resolve(self, mapping: dict[str, Any], url: str, default_status: int) -> _FakeResponse:
         resp = mapping.get(url, _FakeResponse(default_status))
@@ -1176,10 +1223,27 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
         hass._session = session  # type: ignore[attr-defined]
         ok = await async_setup_entry(hass, entry)
         self.assertTrue(ok)
+        self.assertEqual(len(hass._created_sessions), 1)  # type: ignore[attr-defined]
+        self.assertIsInstance(
+            hass._created_sessions[0]["cookie_jar"],  # type: ignore[attr-defined]
+            aiohttp.DummyCookieJar,
+        )
+        self.assertEqual(session.close_count, 0)
         self.assertEqual(len(hass.config_entries.forwarded), 1)
         self.assertEqual(hass.config_entries.forwarded[0][1], PLATFORMS)
         self.assertTrue(await async_unload_entry(hass, entry))
         self.assertEqual(len(hass.config_entries.unloaded), 1)
+        self.assertEqual(session.close_count, 1)
+
+        # Failed first refresh closes the dedicated session
+        bad_session = _FakeSession()
+        bad_session.get_responses["http://192.168.1.20/api/installer-data"] = (
+            aiohttp.ClientError("offline")
+        )
+        hass._session = bad_session  # type: ignore[attr-defined]
+        with self.assertRaises(UpdateFailed):
+            await async_setup_entry(hass, entry)
+        self.assertEqual(bad_session.close_count, 1)
 
 
 class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
@@ -1229,6 +1293,9 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
         )
         schema_keys = {k.key: k for k in auth_form["data_schema"].schema}
         self.assertEqual(schema_keys[CONF_POD_NAME].default, "TestPod1234")
+        auth_pw_field = auth_form["data_schema"].schema[schema_keys[CONF_PASSWORD]]
+        self.assertIsInstance(auth_pw_field, TextSelector)
+        self.assertEqual(auth_pw_field.config["type"], TextSelectorType.PASSWORD)
 
         # Step 2: submitting credentials validates and creates entry
         result = await flow.async_step_auth(
@@ -1290,6 +1357,9 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reauth_form["step_id"], "reauth_confirm")
         reauth_keys = {k.key: k for k in reauth_form["data_schema"].schema}
         self.assertEqual(reauth_keys[CONF_POD_NAME].default, "TestPod1234")
+        reauth_pw_field = reauth_form["data_schema"].schema[reauth_keys[CONF_PASSWORD]]
+        self.assertIsInstance(reauth_pw_field, TextSelector)
+        self.assertEqual(reauth_pw_field.config["type"], TextSelectorType.PASSWORD)
         reauth_res = await flow.async_step_reauth_confirm(
             {CONF_POD_NAME: "TestPod1234", CONF_PASSWORD: "NewPassword!"}
         )
@@ -1321,6 +1391,11 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
             },
         )
         flow._reconfigure_entry = entry
+        reconf_form = await flow.async_step_reconfigure()
+        reconf_keys = {k.key: k for k in reconf_form["data_schema"].schema}
+        reconf_pw_field = reconf_form["data_schema"].schema[reconf_keys[CONF_PASSWORD]]
+        self.assertIsInstance(reconf_pw_field, TextSelector)
+        self.assertEqual(reconf_pw_field.config["type"], TextSelectorType.PASSWORD)
         reconf = await flow.async_step_reconfigure(
             {
                 CONF_HOST: "192.168.1.30",
@@ -1349,6 +1424,14 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reconf_same["type"], "abort")
         self.assertEqual(reconf_same["reason"], "reconfigure_successful")
         self.assertEqual(entry_same.data[CONF_PASSWORD], "Updated")
+
+        # Every flow probe/validation used a dedicated DummyCookieJar session and closed it
+        created = flow.hass._created_sessions  # type: ignore[attr-defined]
+        self.assertGreater(len(created), 0)
+        self.assertTrue(
+            all(isinstance(c["cookie_jar"], aiohttp.DummyCookieJar) for c in created)
+        )
+        self.assertEqual(session.close_count, len(created))
 
 
 if __name__ == "__main__":

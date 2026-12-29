@@ -337,7 +337,7 @@ class HarvestApiClient:
         pod_name: str | None = None,
         now_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        """Initialize the client with a host/URL and shared aiohttp session."""
+        """Initialize the client with a host/URL and dedicated aiohttp session."""
         self._base_url = normalize_base_url(host)
         self._session = session
         self._password = password or None
@@ -361,6 +361,10 @@ class HarvestApiClient:
     def base_url(self) -> str:
         """Return the normalized base URL."""
         return self._base_url
+
+    async def async_close(self) -> None:
+        """Close the dedicated aiohttp session."""
+        await self._session.close()
 
     @property
     def cached_volume(self) -> float | None:

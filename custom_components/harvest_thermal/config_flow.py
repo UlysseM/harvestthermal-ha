@@ -6,11 +6,17 @@ from collections.abc import Mapping
 import logging
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_PASSWORD
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .api import (
     HarvestApiClient,
@@ -24,6 +30,10 @@ from .api import (
 from .const import CONF_POD_NAME, DEFAULT_NAME, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+_PASSWORD_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+)
 
 
 class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -44,21 +54,27 @@ class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
         """Validate host URL and probe GET / for reachability and prefilled pod name."""
         base_url = normalize_base_url(host)
         host_id = normalize_host_id(base_url)
-        client = HarvestApiClient(base_url, async_get_clientsession(self.hass))
-        probe = await client.async_probe()
+        async with async_create_clientsession(
+            self.hass, cookie_jar=aiohttp.DummyCookieJar()
+        ) as session:
+            client = HarvestApiClient(base_url, session)
+            probe = await client.async_probe()
         return base_url, host_id, probe
 
     async def _async_validate_credentials(
         self, host: str, pod_name: str, password: str
     ) -> None:
         """Verify credentials by fetching data from the Harvest Thermal controller."""
-        client = HarvestApiClient(
-            host,
-            async_get_clientsession(self.hass),
-            password=password or None,
-            pod_name=pod_name or None,
-        )
-        await client.async_get_data()
+        async with async_create_clientsession(
+            self.hass, cookie_jar=aiohttp.DummyCookieJar()
+        ) as session:
+            client = HarvestApiClient(
+                host,
+                session,
+                password=password or None,
+                pod_name=pod_name or None,
+            )
+            await client.async_get_data()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -136,7 +152,7 @@ class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Optional(CONF_POD_NAME, default=pod_name_default): str,
-                    password_key: str,
+                    password_key: _PASSWORD_SELECTOR,
                 }
             ),
             description_placeholders={"pod_url": self._host},
@@ -196,7 +212,7 @@ class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Optional(CONF_POD_NAME, default=pod_name_default): str,
-                    vol.Required(CONF_PASSWORD): str,
+                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
                 }
             ),
             description_placeholders={"pod_url": host},
@@ -253,7 +269,7 @@ class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
                 {
                     vol.Required(CONF_HOST, default=current_host): str,
                     vol.Optional(CONF_POD_NAME, default=current_pod_name): str,
-                    vol.Optional(CONF_PASSWORD, default=""): str,
+                    vol.Optional(CONF_PASSWORD, default=""): _PASSWORD_SELECTOR,
                 }
             ),
             description_placeholders={"pod_url": current_host},
