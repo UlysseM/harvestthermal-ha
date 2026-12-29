@@ -54,27 +54,27 @@ class HarvestConfigFlow(ConfigFlow, domain=DOMAIN):
         """Validate host URL and probe GET / for reachability and prefilled pod name."""
         base_url = normalize_base_url(host)
         host_id = normalize_host_id(base_url)
-        async with async_create_clientsession(
+        session = async_create_clientsession(
             self.hass, cookie_jar=aiohttp.DummyCookieJar()
-        ) as session:
-            client = HarvestApiClient(base_url, session)
-            probe = await client.async_probe()
+        )
+        client = HarvestApiClient(base_url, session)
+        probe = await client.async_probe()
         return base_url, host_id, probe
 
     async def _async_validate_credentials(
         self, host: str, pod_name: str, password: str
     ) -> None:
         """Verify credentials by fetching data from the Harvest Thermal controller."""
-        async with async_create_clientsession(
+        session = async_create_clientsession(
             self.hass, cookie_jar=aiohttp.DummyCookieJar()
-        ) as session:
-            client = HarvestApiClient(
-                host,
-                session,
-                password=password or None,
-                pod_name=pod_name or None,
-            )
-            await client.async_get_data()
+        )
+        client = HarvestApiClient(
+            host,
+            session,
+            password=password or None,
+            pod_name=pod_name or None,
+        )
+        await client.async_get_data()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None

@@ -1233,17 +1233,7 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.config_entries.forwarded[0][1], PLATFORMS)
         self.assertTrue(await async_unload_entry(hass, entry))
         self.assertEqual(len(hass.config_entries.unloaded), 1)
-        self.assertEqual(session.close_count, 1)
-
-        # Failed first refresh closes the dedicated session
-        bad_session = _FakeSession()
-        bad_session.get_responses["http://192.168.1.20/api/installer-data"] = (
-            aiohttp.ClientError("offline")
-        )
-        hass._session = bad_session  # type: ignore[attr-defined]
-        with self.assertRaises(UpdateFailed):
-            await async_setup_entry(hass, entry)
-        self.assertEqual(bad_session.close_count, 1)
+        self.assertEqual(session.close_count, 0)
 
 
 class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
@@ -1425,13 +1415,13 @@ class TestConfigFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reconf_same["reason"], "reconfigure_successful")
         self.assertEqual(entry_same.data[CONF_PASSWORD], "Updated")
 
-        # Every flow probe/validation used a dedicated DummyCookieJar session and closed it
+        # Every flow probe/validation used a dedicated DummyCookieJar session without closing it
         created = flow.hass._created_sessions  # type: ignore[attr-defined]
         self.assertGreater(len(created), 0)
         self.assertTrue(
             all(isinstance(c["cookie_jar"], aiohttp.DummyCookieJar) for c in created)
         )
-        self.assertEqual(session.close_count, len(created))
+        self.assertEqual(session.close_count, 0)
 
 
 if __name__ == "__main__":

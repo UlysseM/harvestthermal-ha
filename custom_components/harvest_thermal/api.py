@@ -362,10 +362,6 @@ class HarvestApiClient:
         """Return the normalized base URL."""
         return self._base_url
 
-    async def async_close(self) -> None:
-        """Close the dedicated aiohttp session."""
-        await self._session.close()
-
     @property
     def cached_volume(self) -> float | None:
         """Return the cached tank volume if known."""
